@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>ECHOES — The Air</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#000; overflow:hidden; width:100vw; height:100vh; touch-action:none; }
+  canvas { display:block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+let SW, SH;
+function resize() { SW = canvas.width = window.innerWidth; SH = canvas.height = window.innerHeight; }
+resize();
+window.addEventListener('resize', resize);
+
+// ── WORLD ────────────────────────────────────────────────────────
+const WW = 4400, WH = 3200;
+
+// ── CAMERA ───────────────────────────────────────────────────────
+const cam = { x: WW/2, y: WH*0.6 };
+
+// ── HELPERS ──────────────────────────────────────────────────────
+const wrapX = x => ((x % WW) + WW) % WW;
+const wrapY = y => ((y % WH) + WH) % WH;
+const toScreen = (wx, wy) => ({ x: wx - cam.x + SW/2, y: wy - cam.y + SH/2 });
+const toWorld  = (sx, sy) => ({ x: sx + cam.x - SW/2, y: sy + cam.y - SH/2 });
+function dxW(ax, bx) { let d=bx-ax; if(d>WW/2)d-=WW; if(d<-WW/2)d+=WW; return d; }
+function dyW(ay, by) { let d=by-ay; if(d>WH/2)d-=WH; if(d<-WH/2)d+=WH; return d; }
+function distW(a, b) { return Math.hypot(dxW(a.x,b.x), dyW(a.y,b.y)); }
+
+// ── STATE ────────────────────────────────────────────────────────
+let t = 0, climaxFlash = 0, exitFlash = 0, ambassadorFlash = 0;
+const ambassadorPoints = [];
+
+const seeker = { x:WW/2, y:WH*0.6, vx:0, vy:0, trail:[], glow:0.6 };
+
+const other = {
+  x: WW*0.38, y: WH*0.3,
+  orbitAngle: 0,
+  orbitCX: WW*0.38, orbitCY: WH*0.3,
+  orbitRadius: WW*0.11,
+  trail: [],
+  visibility: 0,
+  contacted: false,
+  responseTimer: 100,
+};
+
+const seekerPulses = [];
+const otherPulses  = [];
+const echoFlashes  = [];
+const climaxPulses = [];
+
+// ── CLOUDS ───────────────────────────────────────────────────────
+const clouds = [];
+for (let i=0; i<220; i++) {
+  clouds.push({
+    x:Math.random()*WW, y:Math.random()*WH,
+    w:100+Math.random()*420, h:22+Math.random()*75,
+    alpha:0.22+Math.random()*0.42, speed:0.05+Math.random()*0.18,
+    hue:208+Math.random()*42, lum:58+Math.random()*36,
+    phase:Math.random()*Math.PI*2, disturbA:0, haze:false,
+  });
+}
+for (let i=0; i<40; i++) {
+  clouds.push({
+    x:Math.random()*WW, y:Math.random()*WH,
+    w:600+Math.random()*900, h:80+Math.random()*180,
+    alpha:0.025+Math.random()*0.04, speed:0.02+Math.random()*0.06,
+    hue:215+Math.random()*30, lum:72+Math.random()*22,
+    phase:Math.random()*Math.PI*2, disturbA:0, haze:true,
+  });
+}
+
+// ── STARS ────────────────────────────────────────────────────────
+const stars = [];
+for (let i=0; i<180; i++) {
+  stars.push({
+    x:     Math.random()*WW,
+    y:     Math.random()*WH,
+    size:  0.3 + Math.random()*1.1,
+    alpha: 0.03 + Math.random()*0.13,
+    phase: Math.random()*Math.PI*2,
+    vx:    (Math.random()-0.5)*0.05,
+    vy:    (Math.random()-0.5)*0.05,
+  });
+}
+
+// ── INPUT ────────────────────────────────────────────────────────
+let pointer = null;
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  pointer = {x:e.clientX, y:e.clientY};
+  seekerPulses.push({x:seeker.x, y:seeker.y, r:0, alpha:0.52});
+});
+canvas.addEventListener('pointermove', e => { if(e.buttons) pointer={x:e.clientX,y:e.clientY}; });
+canvas.addEventListener('pointerup', () => { pointer=null; });
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  pointer={x:e.touches[0].clientX, y:e.touches[0].clientY};
+  seekerPulses.push({x:seeker.x, y:seeker.y, r:0, alpha:0.52});
+}, {passive:false});
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  pointer={x:e.touches[0].clientX, y:e.touches[0].clientY};
+}, {passive:false});
+canvas.addEventListener('touchend', () => { pointer=null; });
+
+// ── UPDATE ───────────────────────────────────────────────────────
+function update() {
+  t++;
+
+  // Seeker
+  if (pointer) {
+    const wp = toWorld(pointer.x, pointer.y);
+    let dx = dxW(seeker.x, wp.x);
+    let dy = dyW(seeker.y, wp.y);
+    const d = Math.hypot(dx, dy);
+    if (d > 3) { seeker.vx += (dx/d)*0.38; seeker.vy += (dy/d)*0.38; }
+  }
+  seeker.vx *= 0.89; seeker.vy *= 0.89;
+  seeker.x = wrapX(seeker.x + seeker.vx);
+  seeker.y = wrapY(seeker.y + seeker.vy);
+  seeker.trail.unshift({x:seeker.x, y:seeker.y});
+  if (seeker.trail.length > 18) seeker.trail.pop();
+  seeker.glow = 0.55 + Math.sin(t*0.04)*0.12;
+
+  // Camera — wrap-aware lerp both axes
+  const cdx = dxW(cam.x, seeker.x);
+  const cdy = dyW(cam.y, seeker.y);
+  cam.x = wrapX(cam.x + cdx*0.07);
+  cam.y = wrapY(cam.y + cdy*0.07);
+
+  // Proximity to albatross
+  const d2other   = distW(seeker, other);
+  const proximity = Math.max(0, 1 - d2other/800);
+  const revealPrx = Math.max(0, 1 - d2other/350);
+
+  // Other visibility
+  if (other.contacted) {
+    other.visibility = Math.min(1, other.visibility + 0.005);
+  } else {
+    const capVis = Math.min(0.12, revealPrx*0.18);
+    other.visibility += (capVis - other.visibility)*0.04;
+  }
+
+  // Albatross orbit
+  other.orbitAngle += 0.0018;
+  other.orbitCX = wrapX(other.orbitCX + 0.14);
+  other.orbitCY = wrapY(other.orbitCY + Math.sin(t*0.003)*0.07);
+  if (proximity > 0.2) {
+    const ang = Math.atan2(dyW(other.orbitCY, seeker.y), dxW(other.orbitCX, seeker.x));
+    other.orbitCX = wrapX(other.orbitCX + Math.cos(ang)*0.35);
+    other.orbitCY = wrapY(other.orbitCY + Math.sin(ang)*0.28);
+  }
+  other.x = wrapX(other.orbitCX + Math.cos(other.orbitAngle)*other.orbitRadius);
+  other.y = wrapY(other.orbitCY + Math.sin(other.orbitAngle)*other.orbitRadius*0.35);
+  other.trail.unshift({x:other.x, y:other.y});
+  if (other.trail.length > 28) other.trail.pop();
+
+  // Other fires invisible pulses
+  other.responseTimer--;
+  if (other.responseTimer <= 0) {
+    other.responseTimer = 130 + Math.random()*160;
+    otherPulses.push({x:other.x, y:other.y, r:0, collided:false});
+  }
+
+  // Expand pulses
+  const pspd = 3.0 + proximity*3;
+  for (let i=seekerPulses.length-1; i>=0; i--) {
+    const p=seekerPulses[i];
+    p.r += pspd; p.alpha *= 0.976;
+    if (p.r > WW*0.62 || p.alpha < 0.005) seekerPulses.splice(i,1);
+  }
+  for (let i=otherPulses.length-1; i>=0; i--) {
+    const p=otherPulses[i];
+    p.r += 2.5 + proximity*2.5;
+    if (p.r > WW*0.62) otherPulses.splice(i,1);
+  }
+
+  // Ping-vs-ping echo
+  for (const sp of seekerPulses) {
+    for (const op of otherPulses) {
+      if (op.collided) continue;
+      const odx = dxW(sp.x, op.x), ody = dyW(sp.y, op.y);
+      const od  = Math.hypot(odx, ody);
+      if (od < 1) continue;
+      if (sp.r + op.r >= od && Math.abs(sp.r - op.r) <= od) {
+        op.collided = true;
+        const frac = sp.r / od;
+        echoFlashes.push({
+          x: wrapX(sp.x + odx*frac),
+          y: wrapY(sp.y + ody*frac),
+          r: 0, alpha: 0.75,
+        });
+      }
+    }
+  }
+
+  for (let i=echoFlashes.length-1; i>=0; i--) {
+    const e=echoFlashes[i];
+    e.r += 1.9; e.alpha *= 0.957;
+    if (e.alpha < 0.008) echoFlashes.splice(i,1);
+  }
+
+  for (let i=climaxPulses.length-1; i>=0; i--) {
+    const p=climaxPulses[i];
+    p.r += 3.2; p.alpha *= 0.972;
+    if (p.r > WW*0.55 || p.alpha < 0.005) climaxPulses.splice(i,1);
+  }
+
+  // Contact
+  if (!other.contacted && d2other < 70) {
+    other.contacted = true; climaxFlash = 1.0;
+    const mx = (seeker.x+other.x)/2, my = (seeker.y+other.y)/2;
+    for (let i=0; i<8; i++) setTimeout(()=>climaxPulses.push({x:mx,y:my,r:0,alpha:0.65}),i*90);
+    ambassadorFlash = 1.0;
+    ambassadorPoints.length = 0;
+    const cSx=toScreen(seeker.x,seeker.y).x, cSy=toScreen(seeker.x,seeker.y).y;
+    for (let i=0; i<300; i++) {
+      const ang=Math.random()*Math.PI*2, spd=1.2+Math.random()*5.5;
+      ambassadorPoints.push({x:cSx,y:cSy,vx:Math.cos(ang)*spd,vy:Math.sin(ang)*spd,
+        size:0.7+Math.random()*2.0,alpha:0.6+Math.random()*0.4,hue:38+Math.random()*28});
+    }
+  }
+  if (climaxFlash > 0) climaxFlash *= 0.94;
+  if (exitFlash   > 0) exitFlash   *= 0.91;
+
+  // Clouds drift + pulse disturbance
+  for (const c of clouds) {
+    c.x = wrapX(c.x + c.speed);
+    for (const sp of seekerPulses) {
+      const dy = Math.abs(dyW(c.y, sp.y));
+      const dx = Math.abs(dxW(c.x, sp.x));
+      if (dy < c.h && Math.abs(dx - sp.r) < 28) {
+        c.disturbA = Math.min(1, c.disturbA + 0.18);
+      }
+    }
+    c.disturbA *= 0.92;
+  }
+
+  // Stars drift
+  for (const s of stars) {
+    s.x = wrapX(s.x + s.vx);
+    s.y = wrapY(s.y + s.vy);
+    s.alpha += Math.sin(t*0.022 + s.phase)*0.002;
+    s.alpha = Math.max(0.02, Math.min(0.16, s.alpha));
+  }
+
+  // Exit (all four edges)
+  if (seeker.x<15 || seeker.x>WW-15 || seeker.y<15 || seeker.y>WH-15) exitFlash = 1.0;
+}
+
+// ── CLOUD COVERAGE SAMPLER ───────────────────────────────────────
+// Returns 0–1: how much non-haze cloud covers a world position
+function cloudCoverAt(wx, wy) {
+  let cover = 0;
+  for (const cl of clouds) {
+    if (cl.haze) continue;
+    // Check closest wrapped copy
+    const dx = dxW(wx, cl.x);
+    const dy = dyW(wy, cl.y);
+    // Normalized ellipse distance
+    const ex = dx / (cl.w/2);
+    const ey = dy / (cl.h/2);
+    const dist = Math.sqrt(ex*ex + ey*ey);
+    if (dist < 1.0) {
+      // Contribution: soft falloff from centre
+      cover += cl.alpha * Math.max(0, 1 - dist) * 1.8;
+    }
+  }
+  return Math.min(1, cover);
+}
+
+// ── CLOUD PASS (hoisted so it can be called in any draw order) ───
+function drawCloudPass(hazeOnly, vpx1, vpx2, vpy1, vpy2) {
+  for (const cl of clouds) {
+    if (cl.haze !== hazeOnly) continue;
+    for (const ox of [0,WW,-WW]) {
+      for (const oy of [0,WH,-WH]) {
+        const wx=cl.x+ox, wy=cl.y+oy;
+        if (wx-cl.w/2>vpx2||wx+cl.w/2<vpx1||wy-cl.h>vpy2||wy+cl.h<vpy1) continue;
+        const s=toScreen(wx,wy);
+        ctx.save();
+        ctx.globalAlpha = cl.alpha*(1+cl.disturbA*0.3);
+        const cg=ctx.createRadialGradient(s.x,s.y,0,s.x,s.y,cl.w/2);
+        cg.addColorStop(0,  `hsla(${cl.hue},${cl.haze?6:18}%,${cl.lum}%,1)`);
+        cg.addColorStop(0.4,`hsla(${cl.hue},${cl.haze?4:14}%,${cl.lum-8}%,${cl.haze?0.35:0.78})`);
+        cg.addColorStop(1,  `hsla(${cl.hue},${cl.haze?2:7}%,${cl.lum-20}%,0)`);
+        ctx.fillStyle=cg;
+        ctx.beginPath(); ctx.ellipse(s.x,s.y,cl.w/2,cl.h/2,0,0,Math.PI*2); ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+}
+
+// ── DRAW ─────────────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0,0,SW,SH);
+
+  // Brightness cycle — cosine of cam.y position in world
+  // Peaks bright at one Y phase, dark at opposite, regardless of direction traveled
+  const bright = 0.5 + 0.5*Math.cos((cam.y/WH)*Math.PI*2);
+
+  // Sky — bright open blue, shifts to golden at bright phase, deep blue at dark
+  const skyHue  = 205 + bright*25;
+  const skyLumT = 42  + bright*38;   // 42–80% — always bright
+  const skyLumB = 35  + bright*30;
+  const bg = ctx.createLinearGradient(0,0,0,SH);
+  bg.addColorStop(0,   `hsl(${skyHue-8},${70+bright*18}%,${skyLumT}%)`);
+  bg.addColorStop(0.55,`hsl(${skyHue+5},${65+bright*15}%,${(skyLumT+skyLumB)/2}%)`);
+  bg.addColorStop(1,   `hsl(${skyHue+18},${60+bright*12}%,${skyLumB}%)`);
+  ctx.fillStyle = bg; ctx.fillRect(0,0,SW,SH);
+
+  // Bright phase — golden midday sun wash
+  if (bright > 0.55) {
+    ctx.save();
+    ctx.globalAlpha = (bright-0.55)/0.45 * 0.32;
+    ctx.fillStyle = 'rgba(255,235,140,1)';
+    ctx.fillRect(0,0,SW,SH);
+    ctx.restore();
+  }
+  // Dark phase — dusk/deep blue tint, still visible not black
+  if (bright < 0.45) {
+    ctx.save();
+    ctx.globalAlpha = (0.45-bright)/0.45 * 0.35;
+    ctx.fillStyle = 'rgba(18,32,75,1)';
+    ctx.fillRect(0,0,SW,SH);
+    ctx.restore();
+  }
+
+  const vpx1=cam.x-SW/2-200, vpx2=cam.x+SW/2+200;
+  const vpy1=cam.y-SH/2-150, vpy2=cam.y+SH/2+150;
+
+  // Stars (more visible in dark phase)
+  const starVis = Math.max(0, 1 - bright*2.0);  // only in deep blue/dusk phase
+  if (starVis > 0.02) {
+    for (const s of stars) {
+      for (const ox of [0,WW,-WW]) {
+        for (const oy of [0,WH,-WH]) {
+          const wx=s.x+ox, wy=s.y+oy;
+          if (wx<vpx1||wx>vpx2||wy<vpy1||wy>vpy2) continue;
+          const ss=toScreen(wx,wy);
+          ctx.save();
+          ctx.globalAlpha = s.alpha * starVis;
+          ctx.fillStyle='rgba(215,208,255,0.9)';
+          ctx.shadowBlur=4; ctx.shadowColor='rgba(200,195,255,0.5)';
+          ctx.beginPath(); ctx.arc(ss.x,ss.y,s.size,0,Math.PI*2); ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
+  }
+
+  drawCloudPass(true, vpx1, vpx2, vpy1, vpy2);   // haze behind seeker/albatross
+
+  // Connection beam — only after contact, fades with distance
+  if (other.contacted && other.visibility > 0.02) {
+    const sS = toScreen(seeker.x, seeker.y);
+    const odx = dxW(seeker.x, other.x);
+    const ody = dyW(seeker.y, other.y);
+    const worldDist = Math.hypot(odx, ody);
+    // Hard cap: never draw if world distance > 400 — prevents seam-crossing flash
+    if (worldDist < 400) {
+      const distFade = Math.max(0, 1 - worldDist/400);
+      const alpha = other.visibility * distFade * distFade * 0.20;
+      if (alpha > 0.004) {
+        const oSx = sS.x + odx, oSy = sS.y + ody;
+        // Skip if endpoint is way off screen (extra seam-crossing guard)
+        if (oSx > -SW && oSx < SW*2 && oSy > -SH && oSy < SH*2) {
+          ctx.save(); ctx.globalAlpha = alpha;
+          const beam = ctx.createLinearGradient(sS.x,sS.y,oSx,oSy);
+          beam.addColorStop(0,   'hsla(50,100%,90%,1)');
+          beam.addColorStop(0.5, 'hsla(42,100%,92%,0.5)');
+          beam.addColorStop(1,   'hsla(55,80%,88%,0)');
+          ctx.strokeStyle = beam; ctx.lineWidth = 0.8+other.visibility*1.0; ctx.lineCap='round';
+          ctx.shadowBlur=8; ctx.shadowColor='rgba(255,230,140,0.15)';
+          ctx.beginPath(); ctx.moveTo(sS.x,sS.y);
+          ctx.quadraticCurveTo(sS.x+odx*0.5+Math.sin(t*0.015)*20, sS.y+ody*0.5+Math.cos(t*0.012)*16, oSx,oSy);
+          ctx.stroke(); ctx.restore();
+        }
+      }
+    }
+  }
+
+  // Seeker pulses — single nearest-copy draw for performance
+  for (const p of seekerPulses) {
+    // Find the on-screen copy whose centre is closest to screen centre
+    let bestS = null, bestD = Infinity;
+    for (const ox of [0,WW,-WW]) {
+      const s = toScreen(p.x+ox, p.y);
+      const d = Math.abs(s.x - SW/2);
+      if (d < bestD) { bestD=d; bestS=s; }
+    }
+    if (!bestS || bestS.x+p.r < -20 || bestS.x-p.r > SW+20) continue;
+    ctx.save(); ctx.globalAlpha=p.alpha*0.65;
+    ctx.strokeStyle='hsl(48,100%,96%)'; ctx.lineWidth=1.4;
+    ctx.shadowBlur=12; ctx.shadowColor='hsl(48,100%,98%)';
+    ctx.beginPath(); ctx.arc(bestS.x,bestS.y,p.r,0,Math.PI*2); ctx.stroke();
+    ctx.globalAlpha=p.alpha*0.18; ctx.lineWidth=0.6;
+    ctx.beginPath(); ctx.arc(bestS.x,bestS.y,p.r*0.87,0,Math.PI*2); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Climax pulses
+  for (const p of climaxPulses) {
+    for (const ox of [0,WW,-WW]) {
+      const s=toScreen(p.x+ox,p.y);
+      if (s.x<-p.r-20||s.x>SW+p.r+20) continue;
+      ctx.save(); ctx.globalAlpha=p.alpha;
+      ctx.strokeStyle='hsl(45,100%,92%)'; ctx.lineWidth=1.5;
+      ctx.shadowBlur=16; ctx.shadowColor='hsl(45,100%,96%)';
+      ctx.beginPath(); ctx.arc(s.x,s.y,p.r,0,Math.PI*2); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Echo flashes — single nearest copy
+  for (const e of echoFlashes) {
+    let bestS=null, bestD=Infinity;
+    for (const ox of [0,WW,-WW]) {
+      const s=toScreen(e.x+ox,e.y);
+      const d=Math.abs(s.x-SW/2)+Math.abs(s.y-SH/2);
+      if(d<bestD){bestD=d;bestS=s;}
+    }
+    if(!bestS||bestS.x+e.r<-40||bestS.x-e.r>SW+40) continue;
+    ctx.save();
+    ctx.globalAlpha=e.alpha;
+    ctx.strokeStyle='hsl(50,100%,98%)'; ctx.lineWidth=2.2;
+    ctx.shadowBlur=22; ctx.shadowColor='rgba(255,255,200,0.95)';
+    ctx.beginPath(); ctx.arc(bestS.x,bestS.y,e.r,0,Math.PI*2); ctx.stroke();
+    ctx.globalAlpha=e.alpha*0.24; ctx.lineWidth=0.8;
+    ctx.beginPath(); ctx.arc(bestS.x,bestS.y,e.r*1.85,0,Math.PI*2); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Exit portals
+
+  // Trails + creatures (drawn between haze and normal cloud layers)
+  // Sample cloud cover at each creature's world position to dim them when behind clouds
+  const seekerCover = cloudCoverAt(seeker.x, seeker.y);
+  const otherCover  = other.contacted ? cloudCoverAt(other.x, other.y) : 0;
+  const seekerDim   = Math.max(0.08, 1 - seekerCover * 0.88);
+  const otherDim    = Math.max(0.08, 1 - otherCover  * 0.88);
+
+  if (other.visibility > 0.02) drawTrailW(other.trail,'hsl(210,35%,78%)',other.visibility*0.10*otherDim);
+  drawTrailW(seeker.trail,'hsl(46,100%,82%)',0.18*seekerDim);
+  if (other.visibility > 0.008) {
+    const oS=toScreen(other.x,other.y);
+    drawAlbatross(oS.x,oS.y,other.visibility*otherDim,other.orbitAngle);
+  }
+  { const sS=toScreen(seeker.x,seeker.y); drawSeeker(sS.x,sS.y,seeker.glow*seekerDim); }
+
+  // Normal clouds drawn over seeker/albatross — they pass behind clouds
+  drawCloudPass(false, vpx1, vpx2, vpy1, vpy2);
+
+  // "A million bright ambassadors of morning" — first contact light burst
+  if (ambassadorFlash > 0.005) {
+    ctx.save();
+    for (const pt of ambassadorPoints) {
+      pt.x+=pt.vx; pt.y+=pt.vy; pt.vx*=0.99; pt.vy*=0.99; pt.alpha*=0.975;
+      ctx.globalAlpha=pt.alpha*ambassadorFlash*0.9;
+      ctx.fillStyle=`hsl(${pt.hue},100%,92%)`;
+      ctx.shadowBlur=7; ctx.shadowColor=`hsl(${pt.hue},100%,98%)`;
+      ctx.beginPath(); ctx.arc(pt.x,pt.y,pt.size,0,Math.PI*2); ctx.fill();
+    }
+    ctx.globalAlpha=Math.min(0.65,ambassadorFlash*0.72);
+    ctx.fillStyle='rgba(255,252,228,1)'; ctx.fillRect(0,0,SW,SH);
+    ctx.restore();
+    ambassadorFlash*=0.983;
+  }
+
+  // Flashes
+  if (climaxFlash > 0.005) {
+    ctx.save(); ctx.globalAlpha=climaxFlash*0.55;
+    ctx.fillStyle='rgba(255,250,218,1)'; ctx.fillRect(0,0,SW,SH); ctx.restore();
+  }
+  if (exitFlash > 0.005) {
+    ctx.save(); ctx.globalAlpha=exitFlash*0.55;
+    ctx.fillStyle='rgba(245,248,255,1)'; ctx.fillRect(0,0,SW,SH); ctx.restore();
+  }
+
+  // Vignette
+  const vig=ctx.createRadialGradient(SW/2,SH/2,SH*0.18,SW/2,SH/2,SH*0.88);
+  vig.addColorStop(0,'rgba(0,0,0,0)'); vig.addColorStop(1,'rgba(0,0,5,0.72)');
+  ctx.fillStyle=vig; ctx.fillRect(0,0,SW,SH);
+}
+
+// ── SEEKER — ascending light-mote, not humanoid ─────────────────
+function drawSeeker(sx,sy,glow) {
+  ctx.save();
+
+  // Outer radiance — large soft halo
+  const og=ctx.createRadialGradient(sx,sy,0,sx,sy,32);
+  og.addColorStop(0,`rgba(255,242,180,${glow*0.55})`);
+  og.addColorStop(0.4,`rgba(255,210,100,${glow*0.18})`);
+  og.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=og; ctx.beginPath(); ctx.arc(sx,sy,32,0,Math.PI*2); ctx.fill();
+
+  // Core bright point
+  ctx.shadowBlur=22; ctx.shadowColor='rgba(255,235,120,0.9)';
+  const core=ctx.createRadialGradient(sx,sy,0,sx,sy,6);
+  core.addColorStop(0,`rgba(255,255,230,${glow})`);
+  core.addColorStop(0.5,`rgba(255,225,120,${glow*0.85})`);
+  core.addColorStop(1,'rgba(255,180,60,0)');
+  ctx.fillStyle=core;
+  ctx.beginPath(); ctx.arc(sx,sy,6,0,Math.PI*2); ctx.fill();
+
+  // Wispy light-trails radiating outward — like heat shimmer or feathers
+  ctx.globalAlpha=glow*0.22;
+  ctx.strokeStyle='rgba(255,230,140,0.9)'; ctx.lineWidth=0.9;
+  ctx.shadowBlur=8; ctx.shadowColor='rgba(255,210,80,0.6)';
+  for (let i=0;i<8;i++) {
+    const ang = (i/8)*Math.PI*2 + t*0.012;
+    const len = 10 + Math.sin(t*0.06+i*0.9)*5;
+    ctx.beginPath();
+    ctx.moveTo(sx,sy);
+    ctx.quadraticCurveTo(
+      sx+Math.cos(ang+0.4)*len*0.5,
+      sy+Math.sin(ang+0.4)*len*0.5,
+      sx+Math.cos(ang)*len,
+      sy+Math.sin(ang)*len
+    );
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+// ── ALBATROSS ────────────────────────────────────────────────────
+function drawAlbatross(sx,sy,vis,angle) {
+  ctx.save(); ctx.globalAlpha=vis;
+  const wing = 40 + Math.sin(angle*2)*7;
+  const dip  = Math.sin(angle*2)*5;
+
+  // Dark silhouette — bird against bright sky
+  ctx.shadowBlur = vis > 0.5 ? 10 : 4;
+  ctx.shadowColor = `rgba(0,0,0,${vis*0.4})`;
+  ctx.strokeStyle = `hsl(220,25%,${18-vis*10}%)`;   // near-black
+  ctx.lineWidth = 2+vis*1.2; ctx.lineCap='round';
+
+  // Body — solid dark
+  ctx.fillStyle=`hsl(215,20%,${20-vis*12}%)`;
+  ctx.beginPath(); ctx.ellipse(sx,sy,7,3,0,0,Math.PI*2); ctx.fill();
+  // Wings — dark filled arcs
+  ctx.fillStyle=`hsl(218,18%,${22-vis*12}%)`;
+  ctx.beginPath();
+  ctx.moveTo(sx-wing, sy+dip);
+  ctx.quadraticCurveTo(sx-wing*0.5, sy-6, sx-2, sy);
+  ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(sx+wing, sy+dip);
+  ctx.quadraticCurveTo(sx+wing*0.5, sy-6, sx+2, sy);
+  ctx.closePath(); ctx.fill();
+  // Wing outline
+  ctx.beginPath();
+  ctx.moveTo(sx-wing, sy+dip);
+  ctx.quadraticCurveTo(sx-wing*0.5, sy-6, sx, sy);
+  ctx.moveTo(sx, sy);
+  ctx.quadraticCurveTo(sx+wing*0.5, sy-6, sx+wing, sy+dip);
+  ctx.stroke();
+  // Head
+  ctx.fillStyle=`hsl(215,16%,${18-vis*10}%)`;
+  ctx.beginPath(); ctx.arc(sx+8,sy-1,3,0,Math.PI*2); ctx.fill();
+
+  if (vis > 0.5) {
+    // Subtle shadow cast downward — bird in sunlight
+    ctx.globalAlpha=(vis-0.5)*0.12;
+    const ag=ctx.createRadialGradient(sx,sy+8,0,sx,sy+8,wing*0.5);
+    ag.addColorStop(0,'rgba(0,0,0,0.4)');
+    ag.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=ag; ctx.beginPath(); ctx.ellipse(sx,sy+12,wing*0.5,8,0,0,Math.PI*2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+
+// ── TRAIL ────────────────────────────────────────────────────────
+function drawTrailW(points,color,maxA) {
+  if (points.length<2) return;
+  ctx.save(); ctx.lineCap='round'; ctx.shadowBlur=6; ctx.shadowColor=color;
+  for (let i=1;i<points.length;i++) {
+    const a=points[i-1], b=points[i];
+    if (Math.abs(dxW(a.x,b.x)) > WW*0.3 || Math.abs(dyW(a.y,b.y)) > WH*0.3) continue;
+    const sa=toScreen(a.x,a.y), sb=toScreen(b.x,b.y);
+    ctx.globalAlpha=maxA*(1-i/points.length);
+    ctx.strokeStyle=color; ctx.lineWidth=(1-i/points.length)*3;
+    ctx.beginPath(); ctx.moveTo(sa.x,sa.y); ctx.lineTo(sb.x,sb.y); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ── LOOP ─────────────────────────────────────────────────────────
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>

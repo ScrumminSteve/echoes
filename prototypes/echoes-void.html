@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>ECHOES — The Void</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#000; overflow:hidden; width:100vw; height:100vh; touch-action:none; }
+  canvas { display:block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+let SW, SH;
+function resize() { SW = canvas.width = window.innerWidth; SH = canvas.height = window.innerHeight; }
+resize();
+window.addEventListener('resize', resize);
+
+// ── PALETTE per world ────────────────────────────────────────────
+// Used for bleed-out (leaving) and bloom-in (arriving)
+const PALETTES = {
+  sea:  { r:20,  g:80,  b:120 },
+  land: { r:80,  g:45,  b:10  },
+  air:  { r:140, g:170, b:220 },
+};
+
+// Simulate coming from 'sea' — change this to test different transitions
+const FROM_WORLD = 'sea';
+const TO_WORLD   = 'land';  // sea→land→air→sea
+
+const fromPal = PALETTES[FROM_WORLD];
+const toPal   = PALETTES[TO_WORLD];
+
+// ── VOID STATE ───────────────────────────────────────────────────
+// Phases:
+//   0: BLEED_OUT  — from-world color bleeds to black (2s)
+//   1: DARK       — pure void, seeker alone (1.5s)
+//   2: PINGS      — other pings arrive from dark, player follows (variable)
+//   3: CONVERGE   — ripples intensify, player near source (0.8s)
+//   4: BLOOM      — new world color blooms outward (2s)
+
+let phase = 0;
+let phaseT = 0;          // frames into current phase
+let t = 0;               // global frame counter
+let generation = 0;      // increments every loop — void grows
+
+// Base durations — scale up with generation
+// Each visit: dark lingers longer, more ping sources, deeper black, more particles
+function getPhaseDur() {
+  const g = generation;
+  return {
+    bleedOut: 130 + g * 20,          // bleeds out slower each time
+    dark:      90 + g * 55,          // darkness holds longer — up to ~8s by gen 5
+    pings:     999,                  // always until player reaches source
+    converge:  50 + g * 8,
+    bloom:    140 + g * 15,
+  };
+}
+let PHASE_DUR = getPhaseDur();
+
+// Per-generation void properties
+function getVoidProps() {
+  const g = generation;
+  return {
+    pingSourceCount: 1 + Math.min(g, 4),      // up to 5 simultaneous sources by gen 4
+    darkDepth:       Math.min(0.98, 0.82+g*0.04), // how black the black gets
+    pingSpeed:       2.2 + g * 0.3,           // pings expand faster, feel more urgent
+    seekerAlphaCap:  Math.max(0.25, 0.7-g*0.09), // seeker gets dimmer — harder to see yourself
+    driftForce:      Math.max(0.1, 0.32-g*0.04), // movement gets harder
+    bloomCount:      220 + g * 80,            // more bloom particles each time
+  };
+}
+
+// ── SEEKER ───────────────────────────────────────────────────────
+const seeker = {
+  x: SW/2, y: SH/2,
+  vx:0, vy:0,
+  trail:[],
+  alpha:0,   // fades in during DARK phase
+};
+
+// ── OTHER PINGS (arrive from unknown direction) ───────────────────
+const otherPings = [];
+let pingSources = [];    // array of sources — grows with generation
+let pingTimer  = 0;
+let pingInterval = 110;
+// pingSource kept as alias to first source for convergence target
+let pingSource = null;
+
+// ── BLOOM PARTICLES ──────────────────────────────────────────────
+const bloomParticles = [];
+
+// ── INPUT ────────────────────────────────────────────────────────
+let pointer = null;
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); pointer={x:e.clientX,y:e.clientY}; }, {passive:false});
+canvas.addEventListener('pointermove', e => { if(e.buttons) pointer={x:e.clientX,y:e.clientY}; });
+canvas.addEventListener('pointerup',   () => pointer=null);
+canvas.addEventListener('touchstart',  e => { e.preventDefault(); pointer={x:e.touches[0].clientX,y:e.touches[0].clientY}; }, {passive:false});
+canvas.addEventListener('touchmove',   e => { e.preventDefault(); pointer={x:e.touches[0].clientX,y:e.touches[0].clientY}; }, {passive:false});
+canvas.addEventListener('touchend',    () => pointer=null);
+
+// ── INIT ─────────────────────────────────────────────────────────
+function initVoid() {
+  PHASE_DUR = getPhaseDur();
+  const props = getVoidProps();
+
+  seeker.x = SW/2; seeker.y = SH/2;
+  seeker.vx = 0; seeker.vy = 0;
+  seeker.trail = [];
+  seeker.alpha = 0;
+
+  // Spawn multiple ping sources — each at a different angle, spread across screen
+  pingSources = [];
+  for (let i=0; i<props.pingSourceCount; i++) {
+    const ang = (i/props.pingSourceCount)*Math.PI*2 + Math.random()*0.8;
+    const dist = Math.min(SW,SH) * (0.28 + Math.random()*0.22);
+    pingSources.push({
+      x: SW/2 + Math.cos(ang)*dist,
+      y: SH/2 + Math.sin(ang)*dist,
+      timer: Math.floor(i * (80/props.pingSourceCount)), // stagger first pings
+      reached: false,
+    });
+  }
+  pingSource = pingSources[0]; // primary — player navigates toward this one
+  pingTimer = 40;
+}
+initVoid();
+
+// ── UPDATE ───────────────────────────────────────────────────────
+function update() {
+  t++;
+  phaseT++;
+
+  if (phase === 0) updateBleedOut();
+  else if (phase === 1) updateDark();
+  else if (phase === 2) updatePings();
+  else if (phase === 3) updateConverge();
+  else if (phase === 4) updateBloom();
+}
+
+function advancePhase() {
+  phase++;
+  phaseT = 0;
+}
+
+function updateBleedOut() {
+  if (phaseT >= PHASE_DUR.bleedOut) advancePhase();
+}
+
+function updateDark() {
+  // Seeker fades in
+  const _cap = getVoidProps().seekerAlphaCap;
+  seeker.alpha = Math.min(_cap, phaseT/50*_cap);
+  if (phaseT >= PHASE_DUR.dark) advancePhase();
+}
+
+function updatePings() {
+  const props = getVoidProps();
+
+  // Seeker movement
+  if (pointer) {
+    const dx = pointer.x - seeker.x, dy = pointer.y - seeker.y;
+    const d  = Math.hypot(dx, dy);
+    if (d > 3) { seeker.vx += (dx/d)*props.driftForce; seeker.vy += (dy/d)*props.driftForce; }
+  }
+  seeker.vx *= 0.88; seeker.vy *= 0.88;
+  seeker.x += seeker.vx; seeker.y += seeker.vy;
+  seeker.x = Math.max(0, Math.min(SW, seeker.x));
+  seeker.y = Math.max(0, Math.min(SH, seeker.y));
+  seeker.trail.unshift({x:seeker.x, y:seeker.y});
+  if (seeker.trail.length > 28) seeker.trail.pop();
+
+  // All sources fire independently
+  for (const src of pingSources) {
+    if (src.reached) continue;
+    const dSrc = Math.hypot(seeker.x - src.x, seeker.y - src.y);
+    const localInterval = Math.max(25, 110 - (1 - dSrc/Math.max(SW,SH))*80);
+    src.timer--;
+    if (src.timer <= 0) {
+      src.timer = localInterval;
+      otherPings.push({ x:src.x, y:src.y, r:0, alpha:0.5+Math.random()*0.15, srcIdx: pingSources.indexOf(src) });
+    }
+  }
+
+  // Expand pings
+  for (let i=otherPings.length-1; i>=0; i--) {
+    const p=otherPings[i];
+    p.r += props.pingSpeed; p.alpha *= 0.975;
+    if (p.alpha < 0.01) otherPings.splice(i,1);
+  }
+
+  // Primary source reach check
+  const dPrimary = Math.hypot(seeker.x - pingSource.x, seeker.y - pingSource.y);
+  if (dPrimary < 40) advancePhase();
+}
+
+function updateConverge() {
+  // Fire rapid pings from source
+  if (phaseT % 8 === 0) {
+    otherPings.push({ x:pingSource.x, y:pingSource.y, r:0, alpha:0.8 });
+  }
+  for (let i=otherPings.length-1; i>=0; i--) {
+    const p=otherPings[i];
+    p.r += 3; p.alpha *= 0.96;
+    if (p.alpha < 0.01) otherPings.splice(i,1);
+  }
+  seeker.vx *= 0.92; seeker.vy *= 0.92;
+  seeker.x += seeker.vx; seeker.y += seeker.vy;
+
+  if (phaseT >= PHASE_DUR.converge) {
+    // Spawn bloom particles from source
+    const props = getVoidProps();
+    for (let i=0; i<props.bloomCount; i++) {
+      const ang = Math.random()*Math.PI*2;
+      const spd = 0.8 + Math.random()*5;
+      bloomParticles.push({
+        x: pingSource.x, y: pingSource.y,
+        vx: Math.cos(ang)*spd, vy: Math.sin(ang)*spd,
+        r: Math.random()*2.5+0.5,
+        alpha: 0.7+Math.random()*0.3,
+        hue: Math.random()*30,  // will be tinted by toPal
+      });
+    }
+    advancePhase();
+  }
+}
+
+function updateBloom() {
+  for (const p of bloomParticles) {
+    p.x+=p.vx; p.y+=p.vy;
+    p.vx*=0.98; p.vy*=0.98;
+    p.alpha*=0.985;
+  }
+  if (phaseT >= PHASE_DUR.bloom) {
+    // Done — in a real game this triggers world transition
+    // For standalone demo, loop back with incremented generation
+    generation++;
+    phase=0; phaseT=0;
+    otherPings.length=0;
+    bloomParticles.length=0;
+    seeker.trail.length=0;
+    initVoid();
+  }
+}
+
+// ── DRAW ─────────────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0,0,SW,SH);
+
+  if      (phase===0) drawBleedOut();
+  else if (phase===1) drawDark();
+  else if (phase===2) drawPings();
+  else if (phase===3) drawConverge();
+  else if (phase===4) drawBloom();
+}
+
+// Easing
+const easeIn  = x => x*x;
+const easeOut = x => 1-(1-x)*(1-x);
+const clamp01 = x => Math.max(0,Math.min(1,x));
+
+function drawBleedOut() {
+  const prog = clamp01(phaseT / PHASE_DUR.bleedOut);
+  const ease = easeIn(prog);
+
+  // From-world color bleeding to black
+  const r = Math.round(fromPal.r * (1-ease));
+  const g = Math.round(fromPal.g * (1-ease));
+  const b = Math.round(fromPal.b * (1-ease));
+  ctx.fillStyle = `rgb(${r},${g},${b})`;
+  ctx.fillRect(0,0,SW,SH);
+
+  // Vignette deepens
+  const vig = ctx.createRadialGradient(SW/2,SH/2,0,SW/2,SH/2,Math.max(SW,SH)*0.7);
+  vig.addColorStop(0,'rgba(0,0,0,0)');
+  vig.addColorStop(1,`rgba(0,0,0,${ease*0.85})`);
+  ctx.fillStyle=vig; ctx.fillRect(0,0,SW,SH);
+}
+
+function drawDark() {
+  // Void depth — gets blacker each generation
+  const dp=getVoidProps();
+  const darkLum=Math.round((1-dp.darkDepth)*18);
+  ctx.fillStyle=`rgb(${darkLum},${darkLum},${darkLum+3})`; ctx.fillRect(0,0,SW,SH);
+  drawSeeker();
+}
+
+function drawPings() {
+  const _dp=getVoidProps(); const _dl=Math.round((1-_dp.darkDepth)*18);
+  ctx.fillStyle=`rgb(${_dl},${_dl},${_dl+3})`; ctx.fillRect(0,0,SW,SH);
+
+  // Ping ripples from source
+  for (const p of otherPings) {
+    ctx.save(); ctx.globalAlpha=p.alpha*0.7;
+    ctx.strokeStyle='rgba(180,200,255,0.9)';
+    ctx.lineWidth=0.8;
+    ctx.shadowBlur=12; ctx.shadowColor='rgba(160,185,255,0.6)';
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Faint glow from each source — proximity reveals them
+  for (const src of pingSources) {
+    if (src.reached) continue;
+    const dSrc = Math.hypot(seeker.x-src.x, seeker.y-src.y);
+    const nearness = Math.max(0, 1-dSrc/280);
+    if (nearness > 0.01) {
+      ctx.save();
+      const sg=ctx.createRadialGradient(src.x,src.y,0,src.x,src.y,55);
+      sg.addColorStop(0,`rgba(175,198,255,${nearness*0.16})`);
+      sg.addColorStop(1,'rgba(0,0,0,0)');
+      ctx.fillStyle=sg; ctx.fillRect(0,0,SW,SH);
+      ctx.restore();
+    }
+  }
+
+  drawSeeker();
+}
+
+function drawConverge() {
+  const _dp=getVoidProps(); const _dl=Math.round((1-_dp.darkDepth)*18);
+  ctx.fillStyle=`rgb(${_dl},${_dl},${_dl+3})`; ctx.fillRect(0,0,SW,SH);
+
+  const prog = clamp01(phaseT/PHASE_DUR.converge);
+
+  // Pings
+  for (const p of otherPings) {
+    ctx.save(); ctx.globalAlpha=p.alpha;
+    ctx.strokeStyle='rgba(200,215,255,0.95)';
+    ctx.lineWidth=1;
+    ctx.shadowBlur=16; ctx.shadowColor='rgba(180,200,255,0.8)';
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Source flare builds
+  const flare=ctx.createRadialGradient(pingSource.x,pingSource.y,0,pingSource.x,pingSource.y,80*prog);
+  flare.addColorStop(0,`rgba(220,230,255,${prog*0.9})`);
+  flare.addColorStop(0.4,`rgba(180,200,255,${prog*0.35})`);
+  flare.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=flare; ctx.fillRect(0,0,SW,SH);
+
+  // White core at source
+  ctx.save();
+  ctx.globalAlpha=prog;
+  ctx.fillStyle='rgba(240,245,255,1)';
+  ctx.shadowBlur=30; ctx.shadowColor='rgba(200,215,255,1)';
+  ctx.beginPath(); ctx.arc(pingSource.x,pingSource.y,4*prog,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+
+  drawSeeker();
+}
+
+function drawBloom() {
+  const prog = clamp01(phaseT/PHASE_DUR.bloom);
+  const ease = easeOut(prog);
+
+  // Black to new world color
+  const r = Math.round(toPal.r * ease);
+  const g = Math.round(toPal.g * ease);
+  const b = Math.round(toPal.b * ease);
+  ctx.fillStyle=`rgb(${r},${g},${b})`; ctx.fillRect(0,0,SW,SH);
+
+  // Bloom particles — colored by to-world palette
+  for (const p of bloomParticles) {
+    if (p.alpha < 0.01) continue;
+    const pr = Math.round(toPal.r*0.6 + 80 + p.hue*2);
+    const pg = Math.round(toPal.g*0.6 + 80 + p.hue*1.5);
+    const pb = Math.round(toPal.b*0.6 + 80 + p.hue);
+    ctx.save();
+    ctx.globalAlpha = p.alpha * (1-prog*0.6);
+    ctx.fillStyle=`rgb(${Math.min(255,pr)},${Math.min(255,pg)},${Math.min(255,pb)})`;
+    ctx.shadowBlur=8; ctx.shadowColor=`rgb(${Math.min(255,pr)},${Math.min(255,pg)},${Math.min(255,pb)})`;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+
+  // Radial bloom from source — new world light
+  const bloomR = ease * Math.max(SW,SH) * 1.4;
+  const bloom=ctx.createRadialGradient(pingSource.x,pingSource.y,0,pingSource.x,pingSource.y,bloomR);
+  bloom.addColorStop(0,`rgba(255,252,240,${0.7*(1-ease*0.8)})`);
+  bloom.addColorStop(0.3,`rgba(${toPal.r+60},${toPal.g+60},${toPal.b+60},${0.3*(1-ease*0.5)})`);
+  bloom.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=bloom; ctx.fillRect(0,0,SW,SH);
+
+  // Vignette softens as bloom arrives
+  const vig=ctx.createRadialGradient(SW/2,SH/2,SH*0.2,SW/2,SH/2,SH*0.85);
+  vig.addColorStop(0,'rgba(0,0,0,0)');
+  vig.addColorStop(1,`rgba(0,0,0,${0.5*(1-ease)})`);
+  ctx.fillStyle=vig; ctx.fillRect(0,0,SW,SH);
+}
+
+// ── SEEKER IN VOID ───────────────────────────────────────────────
+function drawSeeker() {
+  ctx.save();
+  ctx.globalAlpha = seeker.alpha;
+
+  // Trail — very faint
+  for (let i=1;i<seeker.trail.length;i++) {
+    const a=seeker.trail[i-1], b=seeker.trail[i];
+    ctx.globalAlpha = seeker.alpha * (1-i/seeker.trail.length) * 0.35;
+    ctx.strokeStyle='rgba(180,190,255,0.8)';
+    ctx.lineWidth=(1-i/seeker.trail.length)*1.5;
+    ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
+  }
+
+  // Core — small, quiet, just present
+  ctx.globalAlpha = seeker.alpha;
+  const g=ctx.createRadialGradient(seeker.x,seeker.y,0,seeker.x,seeker.y,10);
+  g.addColorStop(0,'rgba(200,210,255,0.9)');
+  g.addColorStop(0.5,'rgba(160,180,255,0.3)');
+  g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=g;
+  ctx.shadowBlur=12; ctx.shadowColor='rgba(180,195,255,0.6)';
+  ctx.beginPath(); ctx.arc(seeker.x,seeker.y,10,0,Math.PI*2); ctx.fill();
+
+  // Tiny bright point
+  ctx.globalAlpha = seeker.alpha * 0.9;
+  ctx.fillStyle='rgba(230,235,255,1)';
+  ctx.shadowBlur=8; ctx.shadowColor='rgba(210,220,255,0.9)';
+  ctx.beginPath(); ctx.arc(seeker.x,seeker.y,2.5,0,Math.PI*2); ctx.fill();
+
+  ctx.restore();
+}
+
+// ── LOOP ─────────────────────────────────────────────────────────
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
