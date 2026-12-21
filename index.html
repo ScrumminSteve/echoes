@@ -2,11 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="ECHOES">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" type="image/png" href="icon-192.png">
 <title>ECHOES</title>
 <style>
 * { margin:0; padding:0; box-sizing:border-box; }
-body { background:#000; overflow:hidden; width:100vw; height:100vh; touch-action:none; }
+html, body { background:#000; }
+body { overflow:hidden; width:100vw; height:100vh; touch-action:none; position:fixed; inset:0; overscroll-behavior:none; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
 canvas { display:block; }
 #hint {
   position:fixed; bottom:32px; left:50%; transform:translateX(-50%);
@@ -38,6 +47,38 @@ let worldIdx       = 0;
 let activeWorld    = 'sea';
 let voidGeneration = 0;
 let worldVeil      = 0;   // 0=clear, 1=fully white — fades in after void bloom
+// ── INCREMENT 1 — the quiet third ────────────────────────────────
+// One extra entity per world. It never pings and looks like its surroundings.
+const EGG_BOUNCE = true;   // false = the pair's invisible push/pull on it is off
+const eggFlips = {sea:false, land:false, air:false};   // each world remembers its own flip across visits
+let worldFlipped = false;  // true while the current world is in opposite colours
+function eggState(key){
+  const f=eggFlips[key];
+  // hold: frames the three must stay together — random 5–20 s, rolled each time the world is entered
+  return {key, hold:300+Math.floor(Math.random()*901), near:0, armed:true, flipT:f?1:0, flipped:f, kvx:0, kvy:0};
+}
+function eggTick(e, together){
+  // Flips once per gathering: the three must part before another long stay can flip it back
+  if(together){ if(e.armed) e.near++; }
+  else { e.near=Math.max(0,e.near-1); if(e.near===0) e.armed=true; }
+  if(e.near>=e.hold){ e.flipped=!e.flipped; eggFlips[e.key]=e.flipped; e.near=0; e.armed=false; }
+  e.flipT = e.flipped ? Math.min(1,e.flipT+0.006) : Math.max(0,e.flipT-0.006);
+  worldFlipped = e.flipped;
+}
+// Before pairing the entity is impervious. Once paired, the Other's pulse reaching it: 50% nothing, 25% pushed away, 25% pulled closer. Nothing is drawn.
+function eggKick(e, dx, dy){
+  if(!EGG_BOUNCE) return;
+  const d=Math.hypot(dx,dy); if(d<1) return;
+  const roll=Math.random();
+  if(roll<0.5) return;                       // 50% impervious
+  const s=(roll<0.75?1:-1)*2.6*Math.max(0,1-d/1400);   // 25% repel, 25% attract
+  e.kvx+=dx/d*s; e.kvy+=dy/d*s;
+}
+function drawFlip(a){
+  if(a<=0.001) return;
+  ctx.save(); ctx.globalCompositeOperation='difference'; ctx.globalAlpha=a;
+  ctx.fillStyle='#fff'; ctx.fillRect(0,0,SW,SH); ctx.restore();
+}
 // Track which worlds the Other has been contacted in
 const contactedWorlds = {sea:false, land:false, air:false};
 let allWorldsContacted = false;   // true once sea+land+air each contacted at least once
@@ -126,6 +167,7 @@ const SEA = (() => {
   let cam={x:WW/2,y:WH*0.38};
   let t=0, climaxFlash=0, exitFlash=0;
   let seeker,other,seekerPulses,otherPulses,echoFlashes,climaxPulses,particles,bubbles,corals;
+  let egg;
 
   const toScreen=(wx,wy)=>({x:wx-cam.x+SW/2,y:wy-cam.y+SH/2});
   const toWorld =(sx,sy)=>({x:sx+cam.x-SW/2,y:sy+cam.y-SH/2});
@@ -144,6 +186,8 @@ const SEA = (() => {
       : WH*0.06 + Math.random()*WH*0.06;  // near surface
     other={x:WW*0.63,y:otherStartY,moveAngle:Math.random()*Math.PI*2,trail:[],visibility:0,contacted:false,responseTimer:80};
     seekerPulses=[]; otherPulses=[]; echoFlashes=[]; climaxPulses=[];
+    egg=eggState('sea'); worldFlipped=egg.flipped;
+    egg.x=Math.random()*WW; egg.y=WH*(0.15+Math.random()*0.7); egg.moveAngle=Math.random()*Math.PI*2;
     particles=[]; bubbles=[];
     for(let i=0;i<320;i++) particles.push({
       x:Math.random()*WW,y:Math.random()*WH,
@@ -234,6 +278,18 @@ const SEA = (() => {
     if(t%9===0)spawnBubble();
     for(let i=bubbles.length-1;i>=0;i--){const b=bubbles[i];b.y-=b.speed;b.x=wrapX(b.x+Math.sin(t*0.022+b.wobble)*0.32);if(b.y<-10)bubbles.splice(i,1);}
 
+    // Increment 1 — the dark one drifts like any other; only the pair's pulses move it
+    egg.moveAngle+=(Math.random()-0.5)*0.05;
+    egg.x=wrapX(egg.x+Math.cos(egg.moveAngle)*0.55+egg.kvx);
+    egg.y=Math.max(28,Math.min(WH-90,egg.y+Math.sin(egg.moveAngle)*0.55+egg.kvy));
+    egg.kvx*=0.965;egg.kvy*=0.965;
+    for(const op of otherPulses){
+      if(op.egged)continue;
+      const kx=dxW(op.x,egg.x),ky=egg.y-op.y;
+      if(op.r>=Math.hypot(kx,ky)){op.egged=true;if(other.contacted)eggKick(egg,kx,ky);}
+    }
+    eggTick(egg, other.contacted&&distW(seeker,egg)<260&&distW(other,egg)<260);
+
     if(seeker.x<15||seeker.x>WW-15)exitFlash=1.0;
   }
 
@@ -321,6 +377,9 @@ const SEA = (() => {
     for(const p of climaxPulses){for(const ox of [0,WW,-WW]){const s=toScreen(p.x+ox,p.y);if(s.x<-p.r-20||s.x>SW+p.r+20)continue;ctx.save();ctx.globalAlpha=p.alpha;ctx.strokeStyle='hsl(52,100%,78%)';ctx.lineWidth=1.2;ctx.shadowBlur=10;ctx.shadowColor='hsl(52,100%,82%)';ctx.beginPath();ctx.arc(s.x,s.y,p.r,0,Math.PI*2);ctx.stroke();ctx.restore();}}
     for(const e of echoFlashes){for(const ox of [0,WW,-WW]){const s=toScreen(e.x+ox,e.y);if(s.x<-e.r-40||s.x>SW+e.r+40)continue;ctx.save();ctx.globalAlpha=e.alpha;ctx.strokeStyle='hsl(185,100%,88%)';ctx.lineWidth=1.8;ctx.shadowBlur=20;ctx.shadowColor='hsl(185,100%,92%)';ctx.beginPath();ctx.arc(s.x,s.y,e.r,0,Math.PI*2);ctx.stroke();ctx.globalAlpha=e.alpha*0.3;ctx.lineWidth=0.7;ctx.beginPath();ctx.arc(s.x,s.y,e.r*1.7,0,Math.PI*2);ctx.stroke();ctx.restore();}}
 
+    // Increment 1 — the dark one (drawn like the light ones, in the colour of the water)
+    {const ex=SW/2+dxW(cam.x,egg.x),ey=egg.y-cam.y+SH/2;if(ex>-80&&ex<SW+80&&ey>-80&&ey<SH+80)drawEggSea(ex,ey,13);}
+
     // Trails + creatures
     drawTrail(other.trail,'hsl(172,100%,68%)',other.visibility*0.17,WW,toScreen);
     drawTrail(seeker.trail,'hsl(195,100%,76%)',0.30,WW,toScreen);
@@ -333,6 +392,7 @@ const SEA = (() => {
       sl.addColorStop(0,'rgba(140,215,255,0)');sl.addColorStop(0.5,'rgba(140,215,255,0.7)');sl.addColorStop(1,'rgba(140,215,255,0)');
       ctx.fillStyle=sl;ctx.fillRect(0,surSY-3,SW,6);ctx.restore();
     }
+    drawFlip(egg.flipT);
     if(climaxFlash>0.005){ctx.save();ctx.globalAlpha=climaxFlash*0.42;ctx.fillStyle='rgba(175,245,255,1)';ctx.fillRect(0,0,SW,SH);ctx.restore();}
     if(exitFlash>0.005){ctx.save();ctx.globalAlpha=exitFlash*0.5;ctx.fillStyle='rgba(200,255,240,1)';ctx.fillRect(0,0,SW,SH);ctx.restore();}
     drawVignette(0,0,8,0.8);
@@ -343,6 +403,23 @@ const SEA = (() => {
     ctx.save();ctx.globalAlpha=0.1;ctx.strokeStyle='rgba(100,185,220,0.5)';ctx.lineWidth=1;
     ctx.beginPath();ctx.moveTo(bx,barY);ctx.lineTo(bx,barY+barH);ctx.stroke();
     ctx.fillStyle='rgba(150,220,255,0.85)';ctx.beginPath();ctx.arc(bx,barY+ratio*barH,2.5,0,Math.PI*2);ctx.fill();ctx.restore();
+  }
+
+  function drawEggSea(sx,sy,radius){
+    const g=0.52+Math.sin(t*0.05+2.1)*0.12;
+    ctx.save();
+    const og=ctx.createRadialGradient(sx,sy,0,sx,sy,radius*5);
+    og.addColorStop(0,`rgba(0,3,10,${g*0.55})`);og.addColorStop(0.4,`rgba(0,3,10,${g*0.16})`);og.addColorStop(1,'rgba(0,3,10,0)');
+    ctx.fillStyle=og;ctx.beginPath();ctx.arc(sx,sy,radius*5,0,Math.PI*2);ctx.fill();
+    const core=ctx.createRadialGradient(sx,sy,0,sx,sy,radius);
+    core.addColorStop(0,'rgba(0,1,5,0.96)');core.addColorStop(0.5,`rgba(1,5,14,${0.55+g*0.4})`);core.addColorStop(1,'rgba(2,8,20,0)');
+    ctx.fillStyle=core;ctx.beginPath();ctx.arc(sx,sy,radius,0,Math.PI*2);ctx.fill();
+    ctx.globalAlpha=g*0.5;ctx.strokeStyle='rgba(0,3,10,1)';ctx.lineWidth=0.7;
+    for(let i=0;i<7;i++){
+      const ang=(i/7)*Math.PI*2+t*0.017+1.3,len=radius*(1.3+Math.sin(t*0.043+i*1.2)*0.45);
+      ctx.beginPath();ctx.moveTo(sx,sy);ctx.quadraticCurveTo(sx+Math.cos(ang+0.45)*len*0.55,sy+Math.sin(ang+0.45)*len*0.55,sx+Math.cos(ang)*len,sy+Math.sin(ang)*len);ctx.stroke();
+    }
+    ctx.restore();
   }
 
   function drawCreatureSea(sx,sy,glow,hue,radius){
@@ -373,6 +450,7 @@ const LAND = (() => {
   let cam={x:WW/2,y:WH*0.62};
   let t=0,climaxFlash=0,exitFlash=0;
   let seeker,other,seekerPulses,otherPulses,echoFlashes,climaxPulses,crowd,torches,dustParticles;
+  let egg,eggP;
 
   const toScreen=(wx,wy)=>({x:wx-cam.x+SW/2,y:wy-cam.y+SH/2});
   const toWorld =(sx,sy)=>({x:sx+cam.x-SW/2,y:sy+cam.y-SH/2});
@@ -395,6 +473,9 @@ const LAND = (() => {
         phase:Math.random()*Math.PI*2,depthT:d,nudgeX:0,nudgeY:0});
     }
     crowd.sort((a,b)=>a.baseY-b.baseY);
+    // Increment 1 — one ordinary person in the crowd
+    egg=eggState('land'); worldFlipped=egg.flipped;
+    eggP=crowd[Math.floor(crowd.length*(0.25+Math.random()*0.7))];
     torches=[];
     for(let i=0;i<22;i++) torches.push({x:(i/21)*WW+Math.random()*80,y:WH*0.32+Math.random()*WH*0.05,flicker:Math.random()*Math.PI*2});
     dustParticles=[];
@@ -461,6 +542,17 @@ const LAND = (() => {
       }
       p.nudgeX*=0.82;p.nudgeY*=0.82;
     }
+    // Increment 1 — only the pair's pulses move that one person
+    eggP.x=wrapX(eggP.x+egg.kvx);
+    eggP.baseY=Math.max(CROWD_TOP,Math.min(CROWD_BOTTOM,eggP.baseY+egg.kvy*0.3));
+    egg.kvx*=0.965;egg.kvy*=0.965;
+    for(const op of otherPulses){
+      if(op.egged)continue;
+      const kx=dxW(op.x,eggP.x),ky=eggP.y-op.y;
+      if(op.r>=Math.hypot(kx,ky)){op.egged=true;if(other.contacted)eggKick(egg,kx,ky);}
+    }
+    eggTick(egg, other.contacted&&distW(seeker,eggP)<240&&distW(other,eggP)<240);
+
     for(const p of dustParticles){
       p.x=wrapX(p.x+p.vx);p.y+=p.vy;p.life+=0.003;
       if(p.y<WH*0.4||p.life>1){p.y=WH*0.75+Math.random()*WH*0.2;p.x=Math.random()*WW;p.life=0;}
@@ -510,11 +602,12 @@ const LAND = (() => {
     if(other.visibility>0.008){const oS=toScreen(other.x,other.y);const odT=Math.max(0,Math.min(1,(other.y-CROWD_TOP)/(CROWD_BOTTOM-CROWD_TOP)));drawFigureLand(oS.x,oS.y,other.visibility,32,4+odT*12);}
     const sS=toScreen(seeker.x,seeker.y);const sdT=Math.max(0,Math.min(1,(seeker.y-CROWD_TOP)/(CROWD_BOTTOM-CROWD_TOP)));drawFigureLand(sS.x,sS.y,seeker.glow,42,4+sdT*12);
 
+    drawFlip(egg.flipT);
     if(climaxFlash>0.005){ctx.save();ctx.globalAlpha=climaxFlash*0.45;ctx.fillStyle='rgba(255,230,140,1)';ctx.fillRect(0,0,SW,SH);ctx.restore();}
     if(exitFlash>0.005){ctx.save();ctx.globalAlpha=exitFlash*0.5;ctx.fillStyle='rgba(255,240,200,1)';ctx.fillRect(0,0,SW,SH);ctx.restore();}
     drawVignette(2,1,0,0.82);
-  }
     if(worldVeil>0.005){ctx.save();ctx.globalAlpha=worldVeil*worldVeil;ctx.fillStyle='rgba(220,180,80,1)';ctx.fillRect(0,0,SW,SH);worldVeil=Math.max(0,worldVeil-0.008);ctx.restore();}
+  }
 
   function drawPersonLand(sx,sy,size,hue,sat,lum,alpha){ctx.save();ctx.globalAlpha=alpha;ctx.fillStyle=`hsl(${hue},${sat}%,${lum}%)`;ctx.beginPath();ctx.ellipse(sx,sy,size*0.42,size*0.7,0,0,Math.PI*2);ctx.fill();ctx.fillStyle=`hsl(${hue},${sat*0.6}%,${lum+6}%)`;ctx.beginPath();ctx.arc(sx,sy-size*0.72,size*0.25,0,Math.PI*2);ctx.fill();ctx.restore();}
 
@@ -568,6 +661,7 @@ const AIR = (() => {
   let cam={x:WW/2,y:WH*0.6};
   let t=0,climaxFlash=0,exitFlash=0,ambassadorFlash=0;
   let seeker,other,seekerPulses,otherPulses,echoFlashes,climaxPulses,clouds,stars,ambassadorPoints;
+  let egg,eggC;
 
   const toScreen=(wx,wy)=>({x:wx-cam.x+SW/2,y:wy-cam.y+SH/2});
   const toWorld =(sx,sy)=>({x:sx+cam.x-SW/2,y:sy+cam.y-SH/2});
@@ -610,6 +704,9 @@ const AIR = (() => {
     clouds=[];
     for(let i=0;i<220;i++) clouds.push({x:Math.random()*WW,y:Math.random()*WH,w:100+Math.random()*420,h:22+Math.random()*75,alpha:0.22+Math.random()*0.42,speed:0.05+Math.random()*0.18,hue:208+Math.random()*42,lum:62+Math.random()*32,phase:Math.random()*Math.PI*2,disturbA:0,haze:false});
     for(let i=0;i<40;i++) clouds.push({x:Math.random()*WW,y:Math.random()*WH,w:600+Math.random()*900,h:80+Math.random()*180,alpha:0.025+Math.random()*0.04,speed:0.02+Math.random()*0.06,hue:215+Math.random()*30,lum:72+Math.random()*22,phase:Math.random()*Math.PI*2,disturbA:0,haze:true});
+    // Increment 1 — one ordinary cloud
+    egg=eggState('air'); worldFlipped=egg.flipped;
+    eggC=clouds[Math.floor(Math.random()*220)];
     stars=[];
     for(let i=0;i<180;i++) stars.push({x:Math.random()*WW,y:Math.random()*WH,size:0.3+Math.random()*1.1,alpha:0.03+Math.random()*0.13,phase:Math.random()*Math.PI*2,vx:(Math.random()-0.5)*0.05,vy:(Math.random()-0.5)*0.05});
   }
@@ -675,6 +772,16 @@ const AIR = (() => {
       for(const sp of seekerPulses){const dy=Math.abs(dyW(c.y,sp.y)),dx=Math.abs(dxW(c.x,sp.x));if(dy<c.h&&Math.abs(dx-sp.r)<28)c.disturbA=Math.min(1,c.disturbA+0.18);}
       c.disturbA*=0.92;
     }
+    // Increment 1 — only the pair's pulses move that one cloud
+    eggC.x=wrapX(eggC.x+egg.kvx);eggC.y=wrapY(eggC.y+egg.kvy);
+    egg.kvx*=0.965;egg.kvy*=0.965;
+    for(const op of otherPulses){
+      if(op.egged)continue;
+      const kx=dxW(op.x,eggC.x),ky=dyW(op.y,eggC.y);
+      if(op.r>=Math.hypot(kx,ky)){op.egged=true;if(other.contacted)eggKick(egg,kx,ky);}
+    }
+    eggTick(egg, other.contacted&&distW(seeker,eggC)<320&&distW(other,eggC)<540);
+
     for(const s of stars){s.x=wrapX(s.x+s.vx);s.y=wrapY(s.y+s.vy);s.alpha+=Math.sin(t*0.022+s.phase)*0.002;s.alpha=Math.max(0.02,Math.min(0.16,s.alpha));}
     if(!finalJourneyMode && (seeker.x<15||seeker.x>WW-15||seeker.y<15||seeker.y>WH-15)) exitFlash=1.0;
 
@@ -751,6 +858,8 @@ const AIR = (() => {
 
     drawCloudPass(false,vpx1,vpx2,vpy1,vpy2);
 
+    drawFlip(egg.flipT);
+
     if(ambassadorFlash>0.005){
       ctx.save();
       for(const pt of ambassadorPoints){pt.x+=pt.vx;pt.y+=pt.vy;pt.vx*=0.99;pt.vy*=0.99;pt.alpha*=0.975;ctx.globalAlpha=pt.alpha*ambassadorFlash*0.9;ctx.fillStyle=`hsl(${pt.hue},100%,92%)`;ctx.shadowBlur=7;ctx.shadowColor=`hsl(${pt.hue},100%,98%)`;ctx.beginPath();ctx.arc(pt.x,pt.y,pt.size,0,Math.PI*2);ctx.fill();}
@@ -822,7 +931,10 @@ const VOID = (() => {
   function init(fromIdx, _toIdx) {
     toIdx=_toIdx;
     fromPal=fromIdx>=0 ? PALETTES[WORLD_ORDER[fromIdx]] : {r:0,g:0,b:0};
+    if(worldFlipped&&fromIdx>=0) fromPal={r:255-fromPal.r,g:255-fromPal.g,b:255-fromPal.b};
+    worldFlipped=false;
     toPal=PALETTES[WORLD_ORDER[_toIdx]];
+    if(eggFlips[WORLD_ORDER[_toIdx]]) toPal={r:255-toPal.r,g:255-toPal.g,b:255-toPal.b};
     PHASE_DUR=getPhaseDur();
     phase=0;phaseT=0;t=0;
     seekerV={x:SW/2,y:SH/2,vx:0,vy:0,trail:[],alpha:0};
@@ -975,6 +1087,8 @@ function fullReset() {
   endTapCount           = 0;
   seaRunCount           = 0;
   worldVeil             = 0;
+  worldFlipped          = false;
+  eggFlips.sea=eggFlips.land=eggFlips.air=false;
   gameEnded             = false;
   // Start in void — first trip takes player to sea
   activeWorld = 'void';
@@ -1005,6 +1119,27 @@ function loop() {
 
 fullReset();
 loop();
+
+// ── FULL SCREEN (outside the game loop) ──────────────────────────
+(function(){
+  let entered = false;
+  function goFull(){
+    if (entered) return;
+    const el = document.documentElement;
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    const enabled = document.fullscreenEnabled || document.webkitFullscreenEnabled;
+    if (!req || !enabled || document.fullscreenElement || document.webkitFullscreenElement) return;
+    try {
+      const r = req.call(el, { navigationUI: 'hide' });
+      entered = true;
+      if (r && r.catch) r.catch(() => { entered = false; });
+    } catch (e) { entered = false; }
+  }
+  ['pointerdown','pointerup','touchend','keydown'].forEach(ev =>
+    window.addEventListener(ev, goFull, { passive: true }));
+  ['fullscreenchange','webkitfullscreenchange'].forEach(ev =>
+    document.addEventListener(ev, resize));
+})();
 </script>
 </body>
 </html>
